@@ -139,7 +139,7 @@
 
 <script>
 'use strict';
-const VERSION = 'PWA 2.2';
+const VERSION = 'PWA 2.3';
 
 // Dirección de CENPADD Central (Implementar → Aplicación web → URL que termina en /exec).
 const URL_API = 'https://script.google.com/macros/s/AKfycbxWRdSUn45l2AIjOAEcErQZP-SniOmd7L_nG8A6sT73l9QFjiz-3fX7jNOj9IFitmE3/exec';
@@ -237,16 +237,18 @@ function guardarBorradorPronto() {
 // Se manda como "text/plain" para que el navegador no tenga que pedir permiso
 // previo (CORS) a Google: así funciona desde GitHub Pages.
 function servidor(accion, ...args) { return llamar(S.proyecto, accion, args); }
+// Igual, pero rindiéndose antes (para consultas de fondo que no deben hacer esperar).
+function servidorRapido(ms, accion, ...args) { return llamar(S.proyecto, accion, args, ms); }
 
 // Igual que servidor(), pero indicando el proyecto (las visitas pendientes guardan el suyo).
 // Si el servidor no contesta en 45 s (señal muy débil), se trata como "sin conexión".
-async function llamar(clave, accion, args) {
+async function llamar(clave, accion, args, limiteMs = 45000) {
   if (!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(URL_API)) {
     throw new Error('La app no tiene configurada la dirección de CENPADD Central (URL_API).');
   }
   let resp;
   const corte = new AbortController();
-  const reloj = setTimeout(() => corte.abort(), 45000);
+  const reloj = setTimeout(() => corte.abort(), limiteMs);
   try {
     resp = await fetch(URL_API, {
       method: 'POST',
@@ -1015,7 +1017,7 @@ function continuarBorrador() {
 // Si no hay señal, deja continuar (el servidor lo revisará de todos modos al enviar).
 async function censoAbierto() {
   esperando(true, 'Revisando…');
-  try { S.config = await servidor('censoDatosIniciales'); return true; }
+  try { S.config = await servidorRapido(8000, 'censoDatosIniciales'); LS.set('config_' + S.proyecto, S.config); return true; }
   catch (e) {
     if (esProyectoNoDisponible(e.message)) { PANTALLA = null; pintarNoDisponible(e.message); return false; }
     return true;
@@ -1284,6 +1286,26 @@ document.addEventListener('change', async (e) => {
 // Enter en el PIN = Entrar
 document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'loginPin') entrar(); });
 
+// Actualiza los datos de la parroquia sin bloquear la pantalla (máximo 20 s).
+// Si el censo ya no está en curso, lo avisa; si no hay señal, sigue con la copia guardada.
+async function actualizarConfigDeFondo() {
+  try {
+    const copiaAnterior = S.config;
+    const nueva = await servidorRapido(20000, 'censoDatosIniciales');
+    S.config = nueva; S.sinSenal = false;
+    LS.set('config_' + S.proyecto, nueva);
+    // Si cambió la lista del equipo y nadie está escribiendo en la entrada, se vuelve a dibujar.
+    const cambioEquipo = JSON.stringify((copiaAnterior || {}).equipo) !== JSON.stringify(nueva.equipo);
+    const escribiendo = document.activeElement && document.activeElement.closest && document.activeElement.closest('#app');
+    if (PANTALLA === pantallaLogin && cambioEquipo && !escribiendo) render();
+  } catch (e) {
+    const m = String(e.message || e);
+    if (esProyectoNoDisponible(m)) { PANTALLA = null; pintarNoDisponible(m); return; }
+    S.sinSenal = esSinRed(m);
+    if (PANTALLA === pantallaInicio) render();
+  }
+}
+
 // ===========================================================================
 // 15) ARRANQUE
 // ===========================================================================
@@ -1293,8 +1315,16 @@ async function arrancar() {
   S.ultimos = LS.get('ultimos') || {};
   if (!S.proyecto) return irA(pantallaParroquia);   // primera vez: elegir parroquia
   PANTALLA = null;
-  pintar('<p class="centro suave">Descargando datos de la parroquia…</p>');
-  if (!(await cargarConfig())) return;
+  const copia = LS.get('config_' + S.proyecto);
+  if (copia) {
+    // Abre AL INSTANTE con los datos guardados en el teléfono y los actualiza por detrás,
+    // para no hacer esperar al encuestador cuando la señal es lenta.
+    S.config = copia;
+    actualizarConfigDeFondo();
+  } else {
+    pintar('<p class="centro suave">Descargando datos de la parroquia…</p>');
+    if (!(await cargarConfig())) return;
+  }
   S.sesion = LS.get('sesion');
   // La sesión vale solo el día en que se entró (el servidor también lo verifica).
   if (!S.sesion || S.sesion.fecha !== hoy()) { S.sesion = null; LS.del('sesion'); return irA(pantallaLogin); }
